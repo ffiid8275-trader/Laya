@@ -1,6 +1,17 @@
 package com.music.laya
 
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import coil3.SingletonImageLoader
+import coil3.request.ImageRequest
+import coil3.toBitmap
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -243,12 +254,37 @@ private fun LockScreen(onClose: () -> Unit) {
             dimmed = true
         }
     }
+    // Player fades out (1s), stays black (1s), then the AOD fades in (1s). A touch brings the player back quickly.
+    var aod by remember { mutableStateOf(false) }
+    val fade = remember { Animatable(1f) }
+    LaunchedEffect(dimmed) {
+        if (dimmed) {
+            fade.animateTo(0f, tween(1_000))
+            delay(1_000L)
+            aod = true
+            fade.animateTo(1f, tween(1_000))
+        } else {
+            if (aod) {
+                fade.snapTo(0f)
+                aod = false
+            }
+            fade.animateTo(1f, tween(300))
+        }
+    }
     // Without this the phone's own timeout turns the screen off before the lyrics can be watched.
     // Only while playing: paused, the screen sleeps as usual.
     val view = LocalView.current
     DisposableEffect(view, state.isPlaying) {
         view.keepScreenOn = state.isPlaying
         onDispose { view.keepScreenOn = false }
+    }
+
+    // The navigation bar is hidden only on the AOD; the player keeps it as before.
+    LaunchedEffect(aod) {
+        (view.context as? android.app.Activity)?.window?.let { window ->
+            val bars = WindowCompat.getInsetsController(window, view)
+            if (aod) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.navigationBars())
+        }
     }
 
     Box(
@@ -280,7 +316,17 @@ private fun LockScreen(onClose: () -> Unit) {
                 )
             },
     ) {
-        if (!dimmed) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }) {
+        if (aod) {
+            val timed = lyrics.orEmpty().filter { it.timeMs > 0 && it.text.isNotBlank() }
+            val now = timed.indexOfLast { it.timeMs <= state.position.positionMs }
+            AodScreen(
+                artworkUrl = song?.thumbnailUrl.artworkAt(COVER_PX),
+                title = song?.let { "${it.title} • ${it.artist}" },
+                previousLine = timed.getOrNull(now - 1)?.text,
+                currentLine = timed.getOrNull(now)?.text,
+            )
+        } else {
             // The cover blurred over the whole screen, for any edge the reflections don't reach.
             // Android 11 and older draw no blur, so there the backdrop is dimmed to stay behind the cover.
             AsyncImage(
@@ -360,7 +406,6 @@ private fun LockScreen(onClose: () -> Unit) {
                     }
                 }
             }
-        }
         // A soft shadow under every word, lyrics included, so white text stays readable on a white cover;
         // on a dark one it can't be seen. The backdrop itself is left as it is.
         CompositionLocalProvider(
@@ -402,7 +447,6 @@ private fun LockScreen(onClose: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                if (!dimmed) {
                     if (song != null) {
                         Text(
                             song.title,
@@ -465,7 +509,110 @@ private fun LockScreen(onClose: () -> Unit) {
                             .clickable(onClick = onClose)
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                     )
+            }
+        }
+        }
+        }
+    }
+}
+
+/** Black screen: faint round artwork behind a stacked clock, "Title • Artist", and two lyric lines at the bottom. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AodScreen(artworkUrl: String?, title: String?, previousLine: String?, currentLine: String?) {
+    val context = LocalContext.current
+    // The new cover is loaded first and only then swapped in, so the cross-fade never passes through a blank.
+    val cover by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, artworkUrl) {
+        value = artworkUrl?.let { url ->
+            val request = ImageRequest.Builder(context).data(url).build()
+            SingletonImageLoader.get(context).execute(request).image?.toBitmap()?.asImageBitmap()
+        }
+    }
+    val time by produceState(Date()) {
+        while (true) {
+            value = Date()
+            delay(60_000L - System.currentTimeMillis() % 60_000L)
+        }
+    }
+    val hours = DateFormat.format(if (DateFormat.is24HourFormat(context)) "HH" else "hh", time).toString()
+    val minutes = DateFormat.format("mm", time).toString()
+    val date = DateFormat.format(DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEMMMd"), time).toString()
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val screen = maxHeight
+        val artSide = minOf(maxWidth * 0.9f, screen * 0.45f)
+        val timeSize = with(LocalDensity.current) { (screen * 0.13f).toSp() }
+        // Twice 38% of the screen, so whatever is centred in it sits at 38%.
+        Box(Modifier.fillMaxWidth().height(screen * 0.76f), contentAlignment = Alignment.Center) {
+            Crossfade(targetState = cover, animationSpec = tween(1_000), label = "aodCover") { image ->
+                if (image != null) {
+                    Image(
+                        bitmap = image,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(artSide)
+                            .graphicsLayer {
+                                alpha = 0.35f
+                                compositingStrategy = CompositingStrategy.Offscreen
+                            }
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    Brush.radialGradient(0f to Color.Black, 0.5f to Color.Black, 1f to Color.Transparent),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            },
+                    )
                 }
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                for (part in listOf(hours, minutes)) {
+                    Text(part, color = Color.White, fontSize = timeSize, lineHeight = timeSize, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        Column(
+            Modifier.fillMaxWidth().offset(y = screen * 0.55f).padding(horizontal = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(date, color = Color.White.copy(alpha = 0.6f), fontSize = 16.sp)
+            if (title != null) {
+                Spacer(Modifier.height(24.dp))
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text(
+                        title,
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 17.sp,
+                        maxLines = 1,
+                        modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
+                    )
+                }
+            }
+        }
+        Column(
+            Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(start = 24.dp, end = 24.dp, bottom = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (previousLine != null) {
+                Text(
+                    previousLine,
+                    color = Color.White.copy(alpha = 0.4f),
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.blur(2.dp, BlurredEdgeTreatment.Unbounded),
+                )
+                Spacer(Modifier.height(14.dp))
+            }
+            if (currentLine != null) {
+                Text(
+                    currentLine,
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    lineHeight = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
     }
