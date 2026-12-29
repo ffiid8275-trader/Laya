@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +54,8 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,15 +68,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import coil3.compose.AsyncImage
@@ -129,6 +138,20 @@ class LockScreenActivity : ComponentActivity() {
             LayaTheme(darkTheme = true, systemFont = systemFont) {
                 LockScreen(onClose = ::close)
             }
+        }
+        hideStatusBar()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideStatusBar()
+    }
+
+    /** The player has its own clock, so the status bar stays away; a swipe down shows it for a moment. */
+    private fun hideStatusBar() {
+        WindowCompat.getInsetsController(window, window.decorView).run {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.statusBars())
         }
     }
 
@@ -190,6 +213,9 @@ private val TEXT_SHADOW = Shadow(Color.Black.copy(alpha = 0.3f), Offset(0f, 1f),
 private const val COVER_PX = 1080
 private const val BACKDROP_PX = 240
 
+/** Untouched for this long, the screen goes black but for the clock and the lyrics. */
+private const val DIM_AFTER_MS = 15_000L
+
 @Composable
 private fun LockScreen(onClose: () -> Unit) {
     val controller = rememberMediaController()
@@ -209,10 +235,41 @@ private fun LockScreen(onClose: () -> Unit) {
     val showProgress by AppSettings.lockScreenProgress.collectAsState()
     val lockCanvas = rememberLockScreenCanvas(song)
 
+    var touching by remember { mutableStateOf(false) }
+    var dimmed by remember { mutableStateOf(false) }
+    LaunchedEffect(touching) {
+        if (!touching) {
+            delay(DIM_AFTER_MS)
+            dimmed = true
+        }
+    }
+    // Without this the phone's own timeout turns the screen off before the lyrics can be watched.
+    // Only while playing: paused, the screen sleeps as usual.
+    val view = LocalView.current
+    DisposableEffect(view, state.isPlaying) {
+        view.keepScreenOn = state.isPlaying
+        onDispose { view.keepScreenOn = false }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .pointerInput(Unit) {
+                // Any touch brings the full player back. The touch that wakes it does nothing else.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val waking = dimmed
+                    touching = true
+                    dimmed = false
+                    if (waking) down.consume()
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (waking) event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                    touching = false
+                }
+            }
             .pointerInput(Unit) {
                 // Swipe up to close, as on the system lock screen.
                 var dragged = 0f
@@ -223,82 +280,83 @@ private fun LockScreen(onClose: () -> Unit) {
                 )
             },
     ) {
-        // The cover blurred over the whole screen, as a wallpaper would be.
-        // The cover blurred over the whole screen, for any edge the reflections don't reach.
-        // Android 11 and older draw no blur, so there the backdrop is dimmed to stay behind the cover.
-        AsyncImage(
-            model = song?.thumbnailUrl.artworkAt(BACKDROP_PX),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .blur(48.dp, BlurredEdgeTreatment.Rectangle)
-                .graphicsLayer { if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) alpha = 0.35f },
-        )
-        // The cover itself, square and sharp, just above the controls, with a blurred mirror image of
-        // it above and below — as a reflection in glass — and its own top and bottom feathered into them.
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val side = minOf(maxWidth, maxHeight)
-            val top = (maxHeight * COVER_BOTTOM - side).coerceAtLeast(0.dp)
-            val cover = song?.thumbnailUrl.artworkAt(COVER_PX)
-            // AutoMix's artwork transition, always on: while two songs blend, every copy of the cover —
-            // the mirror images and the sharp one — dissolves to the next in step with the audio. Any other
-            // song change (a skip, a plain next, Automix off) reveals the next cover over the last the same way.
-            val artwork = rememberMiniAutoMixArtwork(song, state.queue, state.queueIndex, px = COVER_PX, ownSwitch = true)
-            // One blurred layer — mirror image, the cover, mirror image — so the sharp cover's feathered
-            // edges fade into a blur of themselves with no seam. Drawn past the screen by [BLUR_MARGIN]
-            // so the blur has picture to take in at the screen's edges rather than darkening them.
-            Box(
-                Modifier
-                    .requiredSize(maxWidth + BLUR_MARGIN * 2, maxHeight + BLUR_MARGIN * 2)
-                    .graphicsLayer { if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) alpha = 0.35f }
-                    .blur(REFLECTION_BLUR, BlurredEdgeTreatment.Rectangle),
-            ) {
-                for ((y, mirrored) in listOf(top - side to true, top to false, top + side to true)) {
-                    artwork(
-                        cover,
-                        Modifier
-                            .offset(x = BLUR_MARGIN, y = y + BLUR_MARGIN)
-                            .size(side)
-                            .graphicsLayer { if (mirrored) scaleY = -1f },
-                    )
+        if (!dimmed) {
+            // The cover blurred over the whole screen, for any edge the reflections don't reach.
+            // Android 11 and older draw no blur, so there the backdrop is dimmed to stay behind the cover.
+            AsyncImage(
+                model = song?.thumbnailUrl.artworkAt(BACKDROP_PX),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(48.dp, BlurredEdgeTreatment.Rectangle)
+                    .graphicsLayer { if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) alpha = 0.35f },
+            )
+            // The cover itself, square and sharp, just above the controls, with a blurred mirror image of
+            // it above and below — as a reflection in glass — and its own top and bottom feathered into them.
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val side = minOf(maxWidth, maxHeight)
+                val top = (maxHeight * COVER_BOTTOM - side).coerceAtLeast(0.dp)
+                val cover = song?.thumbnailUrl.artworkAt(COVER_PX)
+                // AutoMix's artwork transition, always on: while two songs blend, every copy of the cover —
+                // the mirror images and the sharp one — dissolves to the next in step with the audio. Any other
+                // song change (a skip, a plain next, Automix off) reveals the next cover over the last the same way.
+                val artwork = rememberMiniAutoMixArtwork(song, state.queue, state.queueIndex, px = COVER_PX, ownSwitch = true)
+                // One blurred layer — mirror image, the cover, mirror image — so the sharp cover's feathered
+                // edges fade into a blur of themselves with no seam. Drawn past the screen by [BLUR_MARGIN]
+                // so the blur has picture to take in at the screen's edges rather than darkening them.
+                Box(
+                    Modifier
+                        .requiredSize(maxWidth + BLUR_MARGIN * 2, maxHeight + BLUR_MARGIN * 2)
+                        .graphicsLayer { if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) alpha = 0.35f }
+                        .blur(REFLECTION_BLUR, BlurredEdgeTreatment.Rectangle),
+                ) {
+                    for ((y, mirrored) in listOf(top - side to true, top to false, top + side to true)) {
+                        artwork(
+                            cover,
+                            Modifier
+                                .offset(x = BLUR_MARGIN, y = y + BLUR_MARGIN)
+                                .size(side)
+                                .graphicsLayer { if (mirrored) scaleY = -1f },
+                        )
+                    }
                 }
-            }
-            Box(
-                Modifier
-                    .offset(y = top)
-                    .size(side)
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(
-                            Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                COVER_FEATHER to Color.Black,
-                                1f - COVER_FEATHER to Color.Black,
-                                1f to Color.Transparent,
-                            ),
-                            blendMode = BlendMode.DstIn,
-                        )
-                    },
-            ) {
-                artwork(cover, Modifier.fillMaxSize())
-                // The animated cover over the still one, as on iOS's lock screen (#90): square clips only, shown from
-                // their first frame. The reflections stay the still cover; blurring video three times a frame isn't
-                // worth the battery.
-                lockCanvas?.let { clip ->
-                    var square by remember(clip) { mutableStateOf<Boolean?>(null) }
-                    var rendered by remember(clip) { mutableStateOf(false) }
-                    // Known not to be square: unmounted, so nothing keeps decoding behind the still cover.
-                    if (square != false) {
-                        CanvasArtworkPlayer(
-                            canvas = clip,
-                            isPlaying = state.isPlaying,
-                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (rendered && square == true) 1f else 0f },
-                            // 0 while it loads: not an answer yet.
-                            onAspectRatioChanged = { if (it > 0f) square = it in SQUARE_CLIP },
-                            onRenderedChanged = { rendered = it },
-                        )
+                Box(
+                    Modifier
+                        .offset(y = top)
+                        .size(side)
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    COVER_FEATHER to Color.Black,
+                                    1f - COVER_FEATHER to Color.Black,
+                                    1f to Color.Transparent,
+                                ),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        },
+                ) {
+                    artwork(cover, Modifier.fillMaxSize())
+                    // The animated cover over the still one, as on iOS's lock screen (#90): square clips only, shown from
+                    // their first frame. The reflections stay the still cover; blurring video three times a frame isn't
+                    // worth the battery.
+                    lockCanvas?.let { clip ->
+                        var square by remember(clip) { mutableStateOf<Boolean?>(null) }
+                        var rendered by remember(clip) { mutableStateOf(false) }
+                        // Known not to be square: unmounted, so nothing keeps decoding behind the still cover.
+                        if (square != false) {
+                            CanvasArtworkPlayer(
+                                canvas = clip,
+                                isPlaying = state.isPlaying,
+                                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (rendered && square == true) 1f else 0f },
+                                // 0 while it loads: not an answer yet.
+                                onAspectRatioChanged = { if (it > 0f) square = it in SQUARE_CLIP },
+                                onRenderedChanged = { rendered = it },
+                            )
+                        }
                     }
                 }
             }
@@ -344,68 +402,70 @@ private fun LockScreen(onClose: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                if (song != null) {
-                    Text(
-                        song.title,
-                        color = Color.White,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        song.artist,
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (showProgress && state.durationMs > 0L) {
-                    Spacer(Modifier.height(16.dp))
-                    Progress(state.position.positionMs, state.durationMs) { controller?.seekTo(it) }
-                }
-                Spacer(Modifier.height(20.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TransportButton(Icons.Rounded.SkipPrevious, stringResource(R.string.lock_screen_previous)) {
-                        controller?.seekToPrevious()
+                if (!dimmed) {
+                    if (song != null) {
+                        Text(
+                            song.title,
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            song.artist,
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    TransportButton(
-                        if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        stringResource(R.string.lock_screen_play_pause),
-                        size = 64,
+                    if (showProgress && state.durationMs > 0L) {
+                        Spacer(Modifier.height(16.dp))
+                        Progress(state.position.positionMs, state.durationMs) { controller?.seekTo(it) }
+                    }
+                    Spacer(Modifier.height(20.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        controller?.run { if (isPlaying) pause() else play() }
-                    }
-                    TransportButton(Icons.Rounded.SkipNext, stringResource(R.string.lock_screen_next)) {
-                        controller?.seekToNext()
-                    }
-                    // The notification's Favorite, on the same terms: signed in, and
-                    // not a file on the device.
-                    if (signedIn && song != null && song.localUri == null) {
-                        val liked = likes[song.videoId] == LikeStatus.LIKE
+                        TransportButton(Icons.Rounded.SkipPrevious, stringResource(R.string.lock_screen_previous)) {
+                            controller?.seekToPrevious()
+                        }
                         TransportButton(
-                            if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            stringResource(R.string.lock_screen_like),
-                            tint = if (liked) Color(0xFFFF4D5E) else Color.White,
-                        ) { controller?.toggleFavorite() }
+                            if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            stringResource(R.string.lock_screen_play_pause),
+                            size = 64,
+                        ) {
+                            controller?.run { if (isPlaying) pause() else play() }
+                        }
+                        TransportButton(Icons.Rounded.SkipNext, stringResource(R.string.lock_screen_next)) {
+                            controller?.seekToNext()
+                        }
+                        // The notification's Favorite, on the same terms: signed in, and
+                        // not a file on the device.
+                        if (signedIn && song != null && song.localUri == null) {
+                            val liked = likes[song.videoId] == LikeStatus.LIKE
+                            TransportButton(
+                                if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                stringResource(R.string.lock_screen_like),
+                                tint = if (liked) Color(0xFFFF4D5E) else Color.White,
+                            ) { controller?.toggleFavorite() }
+                        }
                     }
+                    Spacer(Modifier.height(20.dp))
+                    Text(
+                        stringResource(R.string.lock_screen_unlock),
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClose)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
                 }
-                Spacer(Modifier.height(20.dp))
-                Text(
-                    stringResource(R.string.lock_screen_unlock),
-                    color = Color.White.copy(alpha = 0.6f),
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClose)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                )
             }
         }
     }
