@@ -1,0 +1,31 @@
+name: Build Dev APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDevDebug --stacktrace
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: laya-dev-apk
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
